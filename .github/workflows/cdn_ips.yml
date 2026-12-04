@@ -119,7 +119,7 @@ jobs:
 
       - name: Verify served records
         env:
-          BBKR_SERVER: ${{ vars.BBKR_SERVER }}
+          BBKR_SERVER: ${{ secrets.BBKR_SERVER }}
           BBKR_ZONE_BASE: ${{ secrets.BBKR_ZONE_BASE }}
         run: |
           set -uo pipefail
