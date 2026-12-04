@@ -24,21 +24,24 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Fetch and Process IP Lists
+        env:
+          WETEST_KEY: ${{ secrets.WETEST_KEY }}
         run: |
+          : "${WETEST_KEY:?set repo secret WETEST_KEY}"
           CDN_LIST=("cloudflare" "cloudfront")
-          
+
           for provider in "${CDN_LIST[@]}"; do
             echo "Processing $provider..."
-            
+
             mkdir -p "$provider"
-            
-            curl -s -f "https://www.wetest.vip/api/cf2dns/get_${provider}_ip?key=o1zrmHAF&type=v4" \
+
+            curl -s -f "https://www.wetest.vip/api/cf2dns/get_${provider}_ip?key=${WETEST_KEY}&type=v4" \
             | jq -r '.info | to_entries | .[].value[]?.ip // empty' | sort -u > "$provider/v4.list"
 
-            curl -s -f "https://www.wetest.vip/api/cf2dns/get_${provider}_ip?key=o1zrmHAF&type=v6" \
+            curl -s -f "https://www.wetest.vip/api/cf2dns/get_${provider}_ip?key=${WETEST_KEY}&type=v6" \
             | jq -r '.info | to_entries | .[].value[]?.ip // empty' | sort -u > "$provider/v6.list"
           done
-          
+
       - name: Commit and push if changed
         run: |
           if [[ -n $(git status --porcelain) ]]; then
@@ -48,3 +51,82 @@ jobs:
           else
             echo "No changes detected"
           fi
+
+      - name: Sync IP lists to bbkr zones
+        env:
+          BBKR_SERVER: ${{ secrets.BBKR_SERVER }}
+          BBKR_TOKEN: ${{ secrets.BBKR_TOKEN }}
+          BBKR_ZONE_BASE: ${{ secrets.BBKR_ZONE_BASE }}
+          BBKR_ZONE_NS: ${{ secrets.BBKR_ZONE_NS }}
+        run: |
+          set -euo pipefail
+          : "${BBKR_SERVER:?set repo variable BBKR_SERVER}"
+          : "${BBKR_TOKEN:?set repo secret BBKR_TOKEN}"
+          : "${BBKR_ZONE_BASE:?set repo secret BBKR_ZONE_BASE}"
+          : "${BBKR_ZONE_NS:?set repo secret BBKR_ZONE_NS}"
+
+          CDN_LIST=("cloudflare" "cloudfront")
+          NAME="@"
+          TTL=300
+          ZONE_NS="$BBKR_ZONE_NS"
+
+          bbkr() { # bbkr <method> <path> [json]
+            local m=$1 p=$2 d=${3:-}
+            local args=(-sk -X "$m" "$BBKR_SERVER$p" -H "Authorization: Bearer $BBKR_TOKEN")
+            [ -n "$d" ] && args+=(-H "Content-Type: application/json" -d "$d")
+            curl "${args[@]}"
+          }
+
+          for provider in "${CDN_LIST[@]}"; do
+            zone="${provider}.${BBKR_ZONE_BASE}"
+            echo "== $zone"
+
+            # --- ensure zone exists (404 -> create) ---
+            resp=$(bbkr GET "/rzovr/v1/zones/$zone")
+            if [ "$(jq -r '.code' <<<"$resp")" = "404" ]; then
+              echo "zone missing, creating"
+              resp=$(bbkr POST /rzovr/v1/zones \
+                "{\"name\":\"$zone\",\"ns\":[\"$ZONE_NS\"],\"default_ttl\":$TTL,\"dnssec\":true}")
+              jq -e '.code==0' <<<"$resp" >/dev/null || { echo "create failed: $resp"; exit 1; }
+            fi
+
+            # --- desired set = existing NS + fresh A/AAAA ---
+            bbkr GET "/rzovr/v1/zones/$zone/records" \
+              | jq '[.data.records[] | select(.type=="NS")]' > ns.keep.json
+            jq -s 'add' ns.keep.json \
+              <(jq -R -n --arg n "$NAME" --argjson t "$TTL" \
+                 '[inputs | select(length>0) | {name:$n,type:"A",ttl:$t,rdata:.}]' \
+                 < "$provider/v4.list") \
+              <(jq -R -n --arg n "$NAME" --argjson t "$TTL" \
+                 '[inputs | select(length>0) | {name:$n,type:"AAAA",ttl:$t,rdata:.}]' \
+                 < "$provider/v6.list") \
+              > desired.json
+            echo "desired: $(jq 'length' desired.json) records (NS kept: $(jq 'length' ns.keep.json))"
+
+            # --- PUT desired-set; idempotency key = payload hash ---
+            key=$( { echo "$zone"; cat desired.json; } | sha256sum | cut -c1-32 )
+            resp=$(curl -sk -X PUT "$BBKR_SERVER/rzovr/v1/zones/$zone/records" \
+              -H "Authorization: Bearer $BBKR_TOKEN" \
+              -H "Content-Type: application/json" \
+              -H "Idempotency-Key: cdnsync-$key" \
+              -d "{\"records\":$(cat desired.json)}")
+            echo "$resp"
+            jq -e '.code==0' <<<"$resp" >/dev/null || { echo "sync failed for $zone"; exit 1; }
+            jq -r '.data | "changed=\(.changed) serial=\(.serial)"' <<<"$resp"
+            rm -f ns.keep.json desired.json
+          done
+          echo "all zones synced"
+
+      - name: Verify served records
+        env:
+          BBKR_SERVER: ${{ vars.BBKR_SERVER }}
+          BBKR_ZONE_BASE: ${{ secrets.BBKR_ZONE_BASE }}
+        run: |
+          set -uo pipefail
+          host="${BBKR_SERVER#https://}"
+          for provider in cloudflare cloudfront; do
+            zone="${provider}.${BBKR_ZONE_BASE}"
+            n=$(dig +short @"$host" "$zone" A | wc -l)
+            echo "$zone A records served: $n"
+            [ "$n" -gt 0 ] || echo "::warning::$zone has no A records served"
+          done
