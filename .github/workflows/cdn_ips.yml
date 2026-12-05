@@ -66,49 +66,62 @@ jobs:
           : "${BBKR_ZONE_NS:?set repo secret BBKR_ZONE_NS}"
 
           CDN_LIST=("cloudflare" "cloudfront")
-          NAME="@"          # 记录主机名：apex；可改成 "ips" 等
+          NAME="@"
           TTL=300
           ZONE_NS="$BBKR_ZONE_NS"
-          # 注意：建 zone 用 dnssec:false。DS 不在 broker 写入白名单里（发布 DS 是
-          # 控制器/人工的事），签名子区没有父区 DS 会被验证器报 bogus；
-          # 对 IP 池 zone，未签名 + 父区 NSEC 证明 insecure 是干净且零运维的选择。
 
           bbkr() { # bbkr <method> <path> [json]
             local m=$1 p=$2 d=${3:-}
-            local args=(-sk -X "$m" "$BBKR_SERVER$p" -H "Authorization: Bearer $BBKR_TOKEN")
+            local args=(-sk --noproxy '*' -m 60 -X "$m" "$BBKR_SERVER$p" -H "Authorization: Bearer $BBKR_TOKEN")
             [ -n "$d" ] && args+=(-H "Content-Type: application/json" -d "$d")
             curl "${args[@]}"
           }
+          need0() { # need0 <resp> <what>
+            if jq -e '.code==0' <<<"$1" >/dev/null 2>&1; then return 0; fi
+            echo "ERROR: $2: $(head -c 300 <<<"$1")"
+            if jq -e '.code==403' <<<"$1" >/dev/null 2>&1; then
+              echo "HINT: 403 = token 的 zones glob 不覆盖该 zone，重发 token："
+              echo "      bbkr token create --id gh-cdn --role admin --zones '$BBKR_ZONE_BASE,*.${BBKR_ZONE_BASE}'"
+            fi
+            exit 1
+          }
+          ensure_zone() { 
+            local z=$1 resp code
+            resp=$(bbkr GET "/rzovr/v1/zones/$z")
+            code=$(jq -r '.code // empty' <<<"$resp" 2>/dev/null || true)
+            case "$code" in
+              1) return 0 ;;
+              404)
+                echo "zone $z missing, creating (unsigned)"
+                resp=$(bbkr POST /rzovr/v1/zones \
+                  "{\"name\":\"$z\",\"ns\":[\"$ZONE_NS\"],\"default_ttl\":$TTL,\"dnssec\":false}")
+                need0 "$resp" "create zone $z" ;;
+              *) need0 "$resp" "GET zone $z (envelope code='${code:-unparsable}')" ;;
+            esac
+          }
+          
+          ensure_zone "$BBKR_ZONE_BASE"
 
           for provider in "${CDN_LIST[@]}"; do
             zone="${provider}.${BBKR_ZONE_BASE}"
             echo "== $zone"
-
-            # --- ensure zone exists (404 -> create) ---
-            resp=$(bbkr GET "/rzovr/v1/zones/$zone")
-            if [ "$(jq -r '.code' <<<"$resp")" = "404" ]; then
-              echo "zone missing, creating"
-              resp=$(bbkr POST /rzovr/v1/zones \
-                "{\"name\":\"$zone\",\"ns\":[\"$ZONE_NS\"],\"default_ttl\":$TTL,\"dnssec\":false}")
-              jq -e '.code==0' <<<"$resp" >/dev/null || { echo "create failed: $resp"; exit 1; }
-            fi
-
-            # --- ensure the parent zone carries our NS delegation ---
-            # 没有委托时，解析器认为本子域仍属于父区：若父区签名而子区用自己的
-            # key 签（或未签），应答一律 BOGUS。先查后加，避免每小时堆重复 NS。
-            have=$(bbkr GET "/rzovr/v1/zones/$BBKR_ZONE_BASE/records" \
-              | jq --arg n "$zone." --arg t "$ZONE_NS" \
-                  '[.data.records[] | select(.type=="NS" and .name==$n and .rdata==$t)] | length')
+            ensure_zone "$zone"
+            
+            resp=$(bbkr GET "/rzovr/v1/zones/$BBKR_ZONE_BASE/records")
+            need0 "$resp" "GET records of $BBKR_ZONE_BASE"
+            have=$(jq --arg n "$zone." --arg t "$ZONE_NS" \
+              '[.data.records[]? | select(.type=="NS" and .name==$n and .rdata==$t)] | length' <<<"$resp")
             if [ "$have" = "0" ]; then
               echo "adding NS delegation for $provider in $BBKR_ZONE_BASE"
               resp=$(bbkr POST "/rzovr/v1/zones/$BBKR_ZONE_BASE/records:apply" \
                 "{\"ops\":[{\"op\":\"add\",\"name\":\"$provider\",\"type\":\"NS\",\"ttl\":3600,\"rdata\":\"$ZONE_NS\"}]}")
-              jq -e '.code==0' <<<"$resp" >/dev/null || { echo "delegation failed: $resp"; exit 1; }
+              need0 "$resp" "add NS delegation for $zone"
             fi
 
             # --- desired set = existing NS + fresh A/AAAA ---
-            bbkr GET "/rzovr/v1/zones/$zone/records" \
-              | jq '[.data.records[] | select(.type=="NS")]' > ns.keep.json
+            resp=$(bbkr GET "/rzovr/v1/zones/$zone/records")
+            need0 "$resp" "GET records of $zone"
+            jq '[.data.records[]? | select(.type=="NS")]' <<<"$resp" > ns.keep.json
             jq -s 'add' ns.keep.json \
               <(jq -R -n --arg n "$NAME" --argjson t "$TTL" \
                  '[inputs | select(length>0) | {name:$n,type:"A",ttl:$t,rdata:.}]' \
@@ -118,11 +131,7 @@ jobs:
                  < "$provider/v6.list") \
               > desired.json
             echo "desired: $(jq 'length' desired.json) records (NS kept: $(jq 'length' ns.keep.json))"
-
-            # --- PUT desired-set; idempotency key = payload hash ---
-            # 5xx/超时不入 broker 去重表，同 key+同 payload 重试 = 真重执行；
-            # 成功结果会被 replay（X-Idempotent-Replay），重试安全。
-            # -m 150 > nginx proxy_read_timeout(建议 120s)，让代理先断而不是 curl。
+            
             key=$( { echo "$zone"; cat desired.json; } | sha256sum | cut -c1-32 )
             body="{\"records\":$(cat desired.json)}"
             ok=0
