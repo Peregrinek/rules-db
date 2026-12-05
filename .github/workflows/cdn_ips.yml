@@ -120,15 +120,28 @@ jobs:
             echo "desired: $(jq 'length' desired.json) records (NS kept: $(jq 'length' ns.keep.json))"
 
             # --- PUT desired-set; idempotency key = payload hash ---
+            # 5xx/超时不入 broker 去重表，同 key+同 payload 重试 = 真重执行；
+            # 成功结果会被 replay（X-Idempotent-Replay），重试安全。
+            # -m 150 > nginx proxy_read_timeout(建议 120s)，让代理先断而不是 curl。
             key=$( { echo "$zone"; cat desired.json; } | sha256sum | cut -c1-32 )
-            resp=$(curl -sk -X PUT "$BBKR_SERVER/rzovr/v1/zones/$zone/records" \
-              -H "Authorization: Bearer $BBKR_TOKEN" \
-              -H "Content-Type: application/json" \
-              -H "Idempotency-Key: cdnsync-$key" \
-              -d "{\"records\":$(cat desired.json)}")
-            echo "$resp"
-            jq -e '.code==0' <<<"$resp" >/dev/null || { echo "sync failed for $zone"; exit 1; }
-            jq -r '.data | "changed=\(.changed) serial=\(.serial)"' <<<"$resp"
+            body="{\"records\":$(cat desired.json)}"
+            ok=0
+            for attempt in 1 2 3; do
+              resp=$(curl -sk -m 150 -w '\n%{http_code}' -X PUT "$BBKR_SERVER/rzovr/v1/zones/$zone/records" \
+                -H "Authorization: Bearer $BBKR_TOKEN" \
+                -H "Content-Type: application/json" \
+                -H "Idempotency-Key: cdnsync-$key" \
+                -d "$body") || resp=$'\n000'
+              code="${resp##*$'\n'}"; payload="${resp%$'\n'*}"
+              echo "attempt $attempt: HTTP $code"
+              if [ "$code" = 200 ] && jq -e '.code==0' <<<"$payload" >/dev/null 2>&1; then
+                jq -r '.data | "changed=\(.changed) serial=\(.serial)"' <<<"$payload"
+                ok=1; break
+              fi
+              printf '%s\n' "$payload" | head -c 300; echo
+              sleep 10
+            done
+            [ "$ok" = 1 ] || { echo "sync failed for $zone after 3 attempts"; exit 1; }
             rm -f ns.keep.json desired.json
           done
           echo "all zones synced"
